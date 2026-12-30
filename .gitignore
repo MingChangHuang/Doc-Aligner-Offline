@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+CROP_RESULT/
+*.onnx
+*.patch
+*.rej
+*.orig
