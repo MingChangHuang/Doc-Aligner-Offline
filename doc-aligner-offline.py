@@ -303,42 +303,55 @@ def detect_quad_docaligner_offline(img, custom_onnx_path=None):
     w_in = shape[3] if len(shape) == 4 and isinstance(shape[3], int) and shape[3] > 0 else 256
 
     h_orig, w_orig = img.shape[:2]
-    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    resized = cv2.resize(rgb, (w_in, h_in), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
-    blob = np.transpose(resized, (2, 0, 1))[None, ...]
-
-    try:
-        outputs = sess.run(None, {inp.name: blob})
-    except Exception as e:
-        return None, (
-            f"ONNX 推論失敗：{type(e).__name__}: {e} "
-            f"[input={inp.name}, model_shape={shape}, model_type={inp.type}, sent_shape={blob.shape}]"
-        )
-
-    if not outputs:
-        return None, "ONNX 推論回傳空輸出"
-
-    out = np.asarray(outputs[0])
-    # 1. 點回歸輸出：(1, 4, 2) / (4, 2) / (8,)
-    if out.size == 8:
-        pts = out.reshape(4, 2).astype(np.float32)
-        if float(np.max(np.abs(pts))) <= 1.5:
-            pts[:, 0] *= w_orig
-            pts[:, 1] *= h_orig
-            mode = "normalized(0~1)"
-        else:
-            pts[:, 0] *= (w_orig / float(w_in))
-            pts[:, 1] *= (h_orig / float(h_in))
-            mode = f"pixel({w_in}x{h_in})"
-        return repair_quad(pts, w_orig, h_orig), f"點回歸成功 out.shape={out.shape}, mode={mode}"
-
-    # 2. 熱圖輸出：(1, 4, H, W) 或 (4, H, W)
-    quad, hm_msg = _heatmap_to_quad(out, w_orig, h_orig)
-    if quad is not None:
-        return quad, f"{hm_msg} (raw out.shape={out.shape})"
-
-    out_shapes = [np.asarray(o).shape for o in outputs]
-    return None, f"不支援的 ONNX 輸出格式：outputs={out_shapes}（{hm_msg}）"
+    # DocAligner 對文件方向敏感：四個方向都推論，取熱圖信心最高者，
+    # 信心太低（min < 0.03）視為模型沒抓到，退回 OpenCV 備援。
+    best = None  # (score, quad, detail)
+    for k in range(4):
+        im = np.rot90(img, -k) if k else img
+        hh, ww = im.shape[:2]
+        rgb = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
+        resized = cv2.resize(rgb, (w_in, h_in), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+        blob = np.transpose(resized, (2, 0, 1))[None, ...]
+        try:
+            outputs = sess.run(None, {inp.name: blob})
+        except Exception as e:
+            return None, f"ONNX 推論失敗：{type(e).__name__}: {e}"
+        if not outputs:
+            continue
+        out = np.asarray(outputs[0])
+        if out.size == 8:
+            if k:
+                continue
+            pts = out.reshape(4, 2).astype(np.float32)
+            if float(np.max(np.abs(pts))) <= 1.5:
+                pts[:, 0] *= w_orig; pts[:, 1] *= h_orig
+            else:
+                pts[:, 0] *= (w_orig / float(w_in)); pts[:, 1] *= (h_orig / float(h_in))
+            return repair_quad(pts, w_orig, h_orig), f"點回歸成功 out.shape={out.shape}"
+        hm = np.squeeze(out)
+        if hm.ndim != 3 or hm.shape[0] != 4:
+            continue
+        conf = [float(hm[i].max()) for i in range(4)]
+        score = min(conf)
+        quad, hm_msg = _heatmap_to_quad(out, ww, hh)
+        if quad is None:
+            continue
+        q = np.asarray(quad, dtype=np.float64)
+        if k == 1:
+            q = np.column_stack([q[:, 1], (h_orig - 1) - q[:, 0]])
+        elif k == 2:
+            q = np.column_stack([(w_orig - 1) - q[:, 0], (h_orig - 1) - q[:, 1]])
+        elif k == 3:
+            q = np.column_stack([(w_orig - 1) - q[:, 1], q[:, 0]])
+        q = order_points(q.astype(np.float32)) if k else repair_quad(q, w_orig, h_orig)
+        detail = f"{hm_msg} rot={k*90} conf={[round(c,3) for c in conf]}"
+        if best is None or score > best[0]:
+            best = (score, q, detail)
+    if best is not None and best[0] >= 0.03:
+        return best[1].astype(np.float32), best[2]
+    if best is not None:
+        return None, f"ONNX 信心太低 score={best[0]:.3f}（{best[2]}）"
+    return None, "ONNX 無可用輸出"
 
 
 # --- 傳統 CV 備援偵測 ---
@@ -372,7 +385,10 @@ def _score_candidate(pts, img_w, img_h, is_quad, fill_ratio=1.0, full_frame_doc=
     dist_center = np.hypot((cx - img_w * 0.5) / img_w, (cy - img_h * 0.5) / img_h)
     center_score = max(0.0, 1.0 - dist_center * 1.0)
     quad_bonus = 0.35 if is_quad else 0.0
-    return min(area_ratio, 0.85) * 1.2 + float(np.clip(fill_ratio, 0.0, 1.0)) * 0.8 + center_score * 0.35 + quad_bonus
+    score = min(area_ratio, 0.85) * 1.2 + float(np.clip(fill_ratio, 0.0, 1.0)) * 0.8 + center_score * 0.35 + quad_bonus
+    if not full_frame_doc and area_ratio > 0.6:
+        score -= (area_ratio - 0.6) * 3.0  # 非滿版文件時，過大框多半是背景/桌面
+    return score
 
 
 def _extract_masks(small):
@@ -465,6 +481,58 @@ def refine_quad_edges(img, quad, search_radius=None):
     return refined, refined_any
 
 
+def _quad_geometry_ok(q):
+    """文件四角合理性：對邊比例、內角、長寬比、bbox 填充率。"""
+    q = np.asarray(q, dtype=np.float64).reshape(4, 2)
+    if not cv2.isContourConvex(q.astype(np.float32)):
+        return False
+    sides = [np.linalg.norm(q[(i+1)%4]-q[i]) for i in range(4)]
+    if min(sides) < 20:
+        return False
+    if max(sides[0],sides[2])/max(min(sides[0],sides[2]),1) > 2.2: return False
+    if max(sides[1],sides[3])/max(min(sides[1],sides[3]),1) > 2.2: return False
+    w_avg=(sides[0]+sides[2])/2; h_avg=(sides[1]+sides[3])/2
+    if max(w_avg,h_avg)/max(min(w_avg,h_avg),1) > 3.2: return False
+    for i in range(4):
+        v1=q[i-1]-q[i]; v2=q[(i+1)%4]-q[i]
+        cosang=np.dot(v1,v2)/max(np.linalg.norm(v1)*np.linalg.norm(v2),1e-6)
+        ang=np.degrees(np.arccos(np.clip(cosang,-1,1)))
+        if ang < 50 or ang > 130: return False
+    x,y,bw,bh=cv2.boundingRect(q.astype(np.int32))
+    if bw*bh<=0 or cv2.contourArea(q.astype(np.float32))/(bw*bh) < 0.55: return False
+    return True
+
+
+def _find_inner_quad(img, outer):
+    """外框可能是墊子/桌面時，在框內找內層文件矩形（證件、存摺）。"""
+    h,w=img.shape[:2]
+    x,y,bw,bh=cv2.boundingRect(np.asarray(outer,np.int32))
+    x1,y1=max(0,x),max(0,y); x2,y2=min(w,x+bw),min(h,y+bh)
+    if x2-x1<80 or y2-y1<80: return None
+    roi=img[y1:y2,x1:x2]
+    gray=cv2.cvtColor(roi,cv2.COLOR_BGR2GRAY)
+    gray=cv2.GaussianBlur(gray,(5,5),0)
+    edges=cv2.Canny(gray,50,150)
+    edges=cv2.morphologyEx(edges,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+    cnts,_=cv2.findContours(edges,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)
+    outer_area=cv2.contourArea(np.asarray(outer,np.float32))
+    best=None; best_area=0
+    for c in cnts:
+        a=cv2.contourArea(c)
+        if a < outer_area*0.04 or a > outer_area*0.65: continue
+        peri=cv2.arcLength(c,True)
+        approx=cv2.approxPolyDP(c,0.02*peri,True)
+        if len(approx)!=4 or not cv2.isContourConvex(approx): continue
+        q=approx.reshape(4,2).astype(np.float32)+np.array([x1,y1],np.float32)
+        q=order_points(q)
+        if not _quad_geometry_ok(q): continue
+        sides=[np.linalg.norm(q[(i+1)%4]-q[i]) for i in range(4)]
+        ratio=max((sides[0]+sides[2])/2,(sides[1]+sides[3])/2)/max(min((sides[0]+sides[2])/2,(sides[1]+sides[3])/2),1)
+        if ratio < 1.15 or ratio > 2.4: continue
+        if a>best_area: best,best_area=q,a
+    return best
+
+
 def detect_document_quad_ex(img, shrink_ratio=-0.015, custom_onnx_path=None):
     img = _ensure_bgr(img)
     if img is None or img.size == 0:
@@ -474,13 +542,46 @@ def detect_document_quad_ex(img, shrink_ratio=-0.015, custom_onnx_path=None):
     # 1. DocAligner 純離線 ONNX 優先
     ai_quad, ai_detail = detect_quad_docaligner_offline(img, custom_onnx_path=custom_onnx_path)
     if ai_quad is not None:
-        area_ratio = cv2.contourArea(ai_quad) / float(max(h_orig * w_orig, 1))
-        is_convex = cv2.isContourConvex(ai_quad)
-        if 0.08 <= area_ratio <= 0.99 and is_convex:
-            quad = shrink_quad(ai_quad, ratio=shrink_ratio) if shrink_ratio != 0 else ai_quad
+        quad_src = repair_quad(ai_quad, w_orig, h_orig)
+        area_ratio = cv2.contourArea(quad_src) / float(max(h_orig * w_orig, 1))
+        is_convex = cv2.isContourConvex(quad_src)
+        if 0.015 <= area_ratio <= 0.99 and is_convex and _quad_geometry_ok(quad_src):
+            engine_tag = "docaligner-onnx"
+            # 小證件（佔比 < 15%）外擴 ROI 再跑一次 ONNX 精修角點
+            if area_ratio < 0.15:
+                x, y, bw, bh = cv2.boundingRect(quad_src.astype(np.int32))
+                pad_x = int(bw * 0.30)
+                pad_y = int(bh * 0.30)
+                x1 = max(0, x - pad_x)
+                y1 = max(0, y - pad_y)
+                x2 = min(w_orig, x + bw + pad_x)
+                y2 = min(h_orig, y + bh + pad_y)
+                if (x2 - x1) >= 32 and (y2 - y1) >= 32:
+                    roi = img[y1:y2, x1:x2]
+                    roi_quad, roi_detail = detect_quad_docaligner_offline(roi, custom_onnx_path=custom_onnx_path)
+                    if roi_quad is not None:
+                        refined = roi_quad.astype(np.float32) + np.array([x1, y1], dtype=np.float32)
+                        refined = repair_quad(refined, w_orig, h_orig)
+                        ref_area = cv2.contourArea(refined) / float(max(h_orig * w_orig, 1))
+                        if 0.012 <= ref_area <= 0.99 and 0.4*area_ratio <= ref_area <= 2.5*area_ratio and _quad_geometry_ok(refined):
+                            quad_src = refined
+                            area_ratio = ref_area
+                            engine_tag = "docaligner-onnx-roi"
+                            ai_detail = f"{ai_detail} -> roi({roi_detail})"
+            # 內層搜尋只在外框過大（疑似墊子/桌面）時啟用，
+            # 且內框面積至少為外框 30%，避免把文件內的表格誤認成文件。
+            if False and area_ratio > 0.25:  # 內層搜尋誤裁文件內表格，暫停用
+                inner = _find_inner_quad(img, quad_src)
+                if inner is not None:
+                    inner_ratio = cv2.contourArea(inner) / float(max(h_orig * w_orig, 1))
+                    if inner_ratio >= 0.3 * area_ratio:
+                        quad_src = inner
+                        area_ratio = inner_ratio
+                        engine_tag = engine_tag + "-inner"
+            quad = shrink_quad(quad_src, ratio=shrink_ratio) if shrink_ratio != 0 else quad_src
             quad[:, 0] = np.clip(quad[:, 0], 0, w_orig - 1)
             quad[:, 1] = np.clip(quad[:, 1], 0, h_orig - 1)
-            return quad.astype(np.float32), False, 0.95, "docaligner-onnx", f"{ai_detail}, area={area_ratio:.2f}"
+            return quad.astype(np.float32), False, 0.95, engine_tag, f"{ai_detail}, area={area_ratio:.3f}"
         ai_detail = f"ONNX 框未通過幾何檢查（area_ratio={area_ratio:.2f}, convex={is_convex}）| {ai_detail}"
 
     # 2. 傳統 CV 備援
