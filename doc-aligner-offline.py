@@ -6,7 +6,7 @@ Created on Sun Dec 20 10:28:23 2026
 """
 
 """
-單據助手 V0.17（DocAligner 四角順序修正版）
+單據助手 V0.16（DocAligner 四角順序修正版）
 - 優先使用本機 onnxruntime 執行 DocAligner（支援 4 點座標輸出與熱圖輸出）
 - 若 ONNX 載入、推論或輸出解析失敗，會在 Log 明確印出詳細原因後退回 OpenCV
 - 保留「保持方正」核取方塊（預設不開啟）、手動四角預覽與面積均衡合併
@@ -814,7 +814,7 @@ class CropPreviewDialog:
 class ScannerV30_16_DocAligner:
     def __init__(self, root):
         self.root = root
-        self.root.title("單據助手 V0.17 (DocAligner 四角順序修正版)")
+        self.root.title("單據助手 V0.16 (DocAligner 四角順序修正版)")
         self.root.geometry("840x700")
         self.root.minsize(740, 600)
         self.merge_files = []
@@ -840,7 +840,7 @@ class ScannerV30_16_DocAligner:
         outer.pack(fill="both", expand=True)
         header = ttk.Frame(outer)
         header.pack(fill="x", pady=(0, 10))
-        ttk.Label(header, text="單據助手 V0.17", style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text="單據助手 V0.16", style="Title.TLabel").pack(side="left")
         ttk.Label(header, text="DocAligner 離線 ONNX · 詳細錯誤紀錄 · 面積均衡合併", style="Sub.TLabel").pack(side="left", padx=(12, 0), pady=(4, 0))
         notebook = ttk.Notebook(outer)
         notebook.pack(fill="both", expand=True)
