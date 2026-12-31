@@ -6,7 +6,7 @@ Created on Sun Dec 20 10:28:23 2026
 """
 
 """
-單據助手 V0.16（DocAligner 離線 ONNX 診斷版）
+單據助手 V0.17（DocAligner 四角順序修正版）
 - 優先使用本機 onnxruntime 執行 DocAligner（支援 4 點座標輸出與熱圖輸出）
 - 若 ONNX 載入、推論或輸出解析失敗，會在 Log 明確印出詳細原因後退回 OpenCV
 - 保留「保持方正」核取方塊（預設不開啟）、手動四角預覽與面積均衡合併
@@ -97,9 +97,40 @@ def order_points(pts):
     return np.roll(pts, -start, axis=0)
 
 
+def repair_quad(pts, w=None, h=None):
+    """DocAligner 熱圖通道本身就是 TL,TR,BR,BL 順序，不可再用角度重排。
+    文件貼邊/出框時某角會被預測到另一角附近，角度重排會產生蝴蝶結（對角線）。
+    這裡保留通道順序，檢查凸性與邊長，壞角用平行四邊形關係補回。"""
+    q = np.asarray(pts, dtype=np.float64).reshape(4, 2).copy()
+    def ok(qq):
+        if not cv2.isContourConvex(qq.astype(np.float32)):
+            return False
+        sides = [np.linalg.norm(qq[(i+1)%4]-qq[i]) for i in range(4)]
+        diag = np.hypot(w or 1000, h or 1000)
+        return min(sides) > diag*0.03
+    if ok(q):
+        return q.astype(np.float32)
+    # 逐一嘗試用其他三角補壞角，挑對邊長度最接近（最像矩形文件）的候選
+    best, best_score = None, None
+    for i in range(4):
+        cand = q.copy()
+        cand[i] = q[i-1] + q[(i+1)%4] - q[(i+2)%4]
+        if w and h:
+            cand[i,0] = np.clip(cand[i,0], 0, w-1); cand[i,1] = np.clip(cand[i,1], 0, h-1)
+        if not ok(cand):
+            continue
+        sides = [np.linalg.norm(cand[(j+1)%4]-cand[j]) for j in range(4)]
+        score = abs(np.log(sides[0]/max(sides[2],1))) + abs(np.log(sides[1]/max(sides[3],1)))
+        if best_score is None or score < best_score:
+            best, best_score = cand, score
+    if best is not None:
+        return best.astype(np.float32)
+    # 全部補法都失敗才退回角度排序
+    return order_points(q)
+
 def shrink_quad(pts, ratio=0.0):
     """ratio < 0 代表微微外擴留白，避免切到單據邊緣。"""
-    rect = order_points(pts)
+    rect = np.asarray(pts, dtype=np.float32).reshape(4,2)
     ratio = float(np.clip(ratio, -0.05, 0.45))
     if ratio == 0:
         return rect
@@ -108,7 +139,7 @@ def shrink_quad(pts, ratio=0.0):
 
 
 def four_point_transform(image, pts):
-    rect = order_points(pts)
+    rect = repair_quad(pts, image.shape[1], image.shape[0])
     (tl, tr, br, bl) = rect
     w = max(1, int(round(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl)))))
     h = max(1, int(round(max(np.linalg.norm(tr - br), np.linalg.norm(tl - bl)))))
@@ -132,7 +163,7 @@ def rect_deskew_crop(image, quad, pad_ratio=0.006):
     """保持方正的裁切：只依紙張傾斜角把影像「轉正」（純旋轉，不做透視拉伸）。"""
     img = _ensure_bgr(image)
     h, w = img.shape[:2]
-    q = order_points(quad).astype(np.float32)
+    q = repair_quad(quad, w, h)
     ang = _rect_angle(q)
     if abs(ang) < 0.3:
         rot, qr = img, q
@@ -257,7 +288,7 @@ def _heatmap_to_quad(heatmaps, w_orig, h_orig):
             _, _, _, max_loc = cv2.minMaxLoc(m)
             cx, cy = float(max_loc[0]), float(max_loc[1])
         pts.append([cx * (w_orig / float(hw)), cy * (h_orig / float(hh))])
-    return order_points(np.asarray(pts, dtype=np.float32)), f"熱圖解析成功 shape={hm.shape}"
+    return repair_quad(np.asarray(pts, dtype=np.float32), w_orig, h_orig), f"熱圖解析成功 shape={hm.shape}"
 
 
 def detect_quad_docaligner_offline(img, custom_onnx_path=None):
@@ -299,7 +330,7 @@ def detect_quad_docaligner_offline(img, custom_onnx_path=None):
             pts[:, 0] *= (w_orig / float(w_in))
             pts[:, 1] *= (h_orig / float(h_in))
             mode = f"pixel({w_in}x{h_in})"
-        return order_points(pts), f"點回歸成功 out.shape={out.shape}, mode={mode}"
+        return repair_quad(pts, w_orig, h_orig), f"點回歸成功 out.shape={out.shape}, mode={mode}"
 
     # 2. 熱圖輸出：(1, 4, H, W) 或 (4, H, W)
     quad, hm_msg = _heatmap_to_quad(out, w_orig, h_orig)
@@ -783,7 +814,7 @@ class CropPreviewDialog:
 class ScannerV30_16_DocAligner:
     def __init__(self, root):
         self.root = root
-        self.root.title("單據助手 V0.16 (DocAligner 離線診斷版)")
+        self.root.title("單據助手 V0.17 (DocAligner 四角順序修正版)")
         self.root.geometry("840x700")
         self.root.minsize(740, 600)
         self.merge_files = []
@@ -809,7 +840,7 @@ class ScannerV30_16_DocAligner:
         outer.pack(fill="both", expand=True)
         header = ttk.Frame(outer)
         header.pack(fill="x", pady=(0, 10))
-        ttk.Label(header, text="單據助手 V0.16", style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text="單據助手 V0.17", style="Title.TLabel").pack(side="left")
         ttk.Label(header, text="DocAligner 離線 ONNX · 詳細錯誤紀錄 · 面積均衡合併", style="Sub.TLabel").pack(side="left", padx=(12, 0), pady=(4, 0))
         notebook = ttk.Notebook(outer)
         notebook.pack(fill="both", expand=True)
